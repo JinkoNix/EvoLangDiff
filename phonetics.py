@@ -96,9 +96,11 @@ def trajectory_distance(g1: np.ndarray, g2: np.ndarray) -> float:
 
 
 def segment_effort(G: np.ndarray, taus: np.ndarray | float = 1.0, env=None) -> np.ndarray:
-    """Biomechanical effort (>= 0): posture, extreme-place strain, double-closure clicks, and airflow."""
+    """Biomechanical effort (>= 0): posture, extreme-place strain, aridity dehydration, and airflow."""
     G = np.asarray(G, dtype=np.float32)[..., :9]
     alt = float(getattr(env, "altitude", 0.0)) if env else 0.0
+    hum = float(getattr(env, "humidity", 0.50)) if env else 0.50
+    temp = float(getattr(env, "temperature", 0.50)) if env else 0.50
     veg = float(getattr(env, "vegetation", 0.30)) if env else 0.30
     rough = float(getattr(env, "roughness", 0.10)) if env else 0.10
     rho = math.exp(-0.95 * max(0.0, alt))
@@ -130,8 +132,13 @@ def segment_effort(G: np.ndarray, taus: np.ndarray | float = 1.0, env=None) -> n
     pulmonic_flow = (0.06 + 0.18 * turbulence + 0.05 * g6) * (0.25 + 1.15 * np.maximum(0.0, g7 - 0.25))
     e_air = (1.0 - 0.85 * is_glottalic) * (pulmonic_flow / (rho ** 2.0))
 
-    voicing_drag = 0.24 * np.exp(-((g7 - 0.40) / 0.14) ** 2) * np.exp(-15.0 * a_oral) * ((1.0 - g6) ** 2)
-    return (0.06 + e_muscle + e_air + voicing_drag) * taus
+    voicing_drag = 0.15 * np.exp(-((g7 - 0.40) / 0.14) ** 2) * np.exp(-15.0 * a_oral) * ((1.0 - g6) ** 2)
+
+    # Arid/cold respiratory hydration loss on sustained open modal vowels (pushes dry climates toward consonants)
+    dryness = max(0.0, 0.45 - hum) * (1.0 + 0.60 * max(0.0, temp - 0.50)) + 0.50 * max(0.0, 0.30 - temp)
+    arid_loss = 0.55 * dryness * a_oral * (1.0 - 0.60 * G[..., 1]) * np.exp(-((g7 - 0.40) / 0.15) ** 2)
+
+    return (0.06 + e_muscle + e_air + voicing_drag + arid_loss) * taus
 
 
 def transition_cost(p1, p2, tau1: float = 1.0, tau2: float = 1.0, **kwargs) -> float:
@@ -147,7 +154,8 @@ def transition_cost(p1, p2, tau1: float = 1.0, tau2: float = 1.0, **kwargs) -> f
     same_class = v1 * v2 + (1.0 - v1) * (1.0 - v2)
 
     kin = float(np.sum(INERTIA * ((g1 - g2) ** 2)) / (min_tau ** 0.85))
-    ocp = 1.60 * math.exp(-3.5 * float(sensory_distance(g1, g2))) * same_class
+    oral_dist = float(np.linalg.norm(g1[:6] - g2[:6]))
+    ocp = 1.60 * math.exp(-3.5 * oral_dist) * same_class
     return round(kin + ocp, 3)
 
 
@@ -301,8 +309,8 @@ _CANONICAL_ATTRACTORS: list[tuple[str, list[float]]] = [
     ("ʎ",  [1.00, 0.0, 1.00, 0.00, 0.06, 0.08, 0.00, 0.40, 0.50]),
     ("ʟ",  [1.00, 0.0, 1.00, 0.00, 0.06, 0.75, 0.00, 0.40, 0.50]),
     ("ɾ",  [1.00, 0.0, 0.14, 0.25, 0.60, 0.40, 0.00, 0.40, 0.50]),
-    ("r",  [1.00, 0.0, 0.06, 0.25, 0.60, 0.40, 0.00, 0.40, 0.50]),
-    ("r̥",  [1.00, 0.0, 0.06, 0.25, 0.60, 0.40, 0.00, 0.60, 0.50]),
+    ("r",  [1.00, 0.0, 0.11, 0.25, 0.60, 0.40, 0.00, 0.40, 0.50]),
+    ("r̥",  [1.00, 0.0, 0.11, 0.25, 0.60, 0.40, 0.00, 0.60, 0.50]),
     ("ɽ",  [1.00, 0.0, 0.14, 0.90, 0.60, 0.40, 0.00, 0.40, 0.50]),
     ("ʀ",  [1.00, 0.0, 1.00, 0.00, 0.05, 0.88, 0.00, 0.40, 0.50]),
     ("ɹ",  [1.00, 0.0, 0.22, 0.42, 0.52, 0.42, 0.00, 0.40, 0.50]),

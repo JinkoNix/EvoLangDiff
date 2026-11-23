@@ -177,6 +177,7 @@ def sound_change_step(
     """Metropolis-Hastings diachronic step: mergers, conditioned drift, unconditioned drift, and word erosion."""
     rng = _as_np_rng(rng)
     env_fn = env if callable(env) else (lambda _w: env)
+    eff_conf_scale = conf_scale * (0.85 + 0.45 * math.log1p(len(words) / 40.0))
 
     # Erosion mode: drop a weak segment from a multi-segment word (CVCV -> CVC / CCV / CV)
     erodible = [wi for wi, w in enumerate(words) if len(w.phonemes) >= 3]
@@ -207,7 +208,7 @@ def sound_change_step(
                     if s_ij > 1e-3:
                         dw = trajectory_distance(ga, rw.tensor[:, :9])
                         conf += s_ij * float(getattr(rw, "usage_frequency", 1.0)) * math.exp(-(dw * dw) * inv_2sig2)
-                return e_t + lam_conf * conf_scale * w_freq * (conf / max(1, len(ref_words)))
+                return e_t + lam_conf * eff_conf_scale * w_freq * (conf / max(1, len(ref_words)))
 
             e0 = erode_energy()
             w.phonemes = phs[:drop_j] + phs[drop_j + 1 :]
@@ -354,7 +355,7 @@ def sound_change_step(
                     P2 = S2[..., 7]
                     D = D + 1.40 * np.mean(np.abs(P1 - P2), axis=-1)
                 conf_per_s[s_idx] += np.sum(pair_weights[np.ix_(s_idx, r_idx)] * np.exp(-(D * D) * inv_2sig2), axis=1)
-        e_conf = float(lam_conf * conf_scale * np.sum(sample_freqs * (conf_per_s / n_ref_total)))
+        e_conf = float(lam_conf * eff_conf_scale * np.sum(sample_freqs * (conf_per_s / n_ref_total)))
         return e_tok, e_conf
 
     tok0, conf0 = local_energy()
@@ -1193,6 +1194,7 @@ class WorldGrid:
         n_words = len(self.lexical_manifold)
         land_mask = self.elev > 0.0
 
+        # Ecological & sociolinguistic phonetic drift fields
         rho = np.exp(-0.85 * np.maximum(0.0, self.elev))
         target_b8 = np.clip(0.40 * (1.0 - rho) - 0.50 * self.hum * np.maximum(0.0, 0.30 - self.elev), -0.30, 0.30)
         target_b7 = np.clip(-0.50 * (1.0 - rho) * (1.0 - self.hum), -0.60, 0.0)
@@ -1231,11 +1233,13 @@ class WorldGrid:
             GPUSemanticEngine.step_word_presence(self._wp_buf, n_words, 0.035 * self.permeability, land_mask, self.pop, dt_scale=2.0)
             self._wp_dirty = True
 
+        # Lexical expansion across settled cells
         from lexicon import LexiconGenerator
         from language import LanguageProfile
 
         total_global_pop = float(np.sum(self.pop[land_mask]))
-        global_lexical_target = int(350 + 2500 * math.tanh(total_global_pop * 0.005) + 35 * max(1, len(self.polities)))
+        total_infra = float(np.sum(self.infrastructure[land_mask]))
+        global_lexical_target = int(400 + 3800 * math.tanh(total_global_pop * 0.004) + 900 * math.tanh(total_infra * 0.015) + 45 * max(1, len(self.polities)))
         settled_y, settled_x = np.nonzero((self.pop > 0.25) & land_mask)
 
         if len(settled_y) > 0 and n_words < global_lexical_target and self.epoch % 2 == 0:
@@ -1282,16 +1286,26 @@ class WorldGrid:
                 else:
                     local_pool = self._overlay_view(local_pool, sx, sy)
 
+                content_cands = [w for w in active_local if w.category == LexicalCategory.CONTENT_OPEN]
                 new_word = None
                 coin_roll = self.rng.random()
-                max_fam += 1
 
-                if coin_roll < 0.65 and len(active_local) >= 2:
-                    content_cands = [w for w in active_local if w.category == LexicalCategory.CONTENT_OPEN]
-                    if content_cands:
-                        base_candidate = content_cands[int(self.rng.integers(len(content_cands)))]
-                        deriv_mode = str(self.rng.choice(["agent", "instrument", "locative", "diminutive", "augmentative"]))
-                        new_word = LexiconGenerator.derive_productive_concept(base_candidate, deriv_mode, active_local, profile=prof_site, env=env_site)
+                # 1. Productive Affixation (35%)
+                if coin_roll < 0.35 and len(content_cands) >= 2:
+                    base_candidate = content_cands[int(self.rng.integers(len(content_cands)))]
+                    deriv_mode = str(self.rng.choice(["agent", "instrument", "locative", "diminutive", "augmentative"]))
+                    new_word = LexiconGenerator.derive_productive_concept(
+                        base_candidate, deriv_mode, active_local, profile=prof_site, env=env_site
+                    )
+
+                # 2. Free 2-Stem Compounding (30%)
+                elif coin_roll < 0.65 and len(content_cands) >= 2:
+                    c1, c2 = self.rng.choice(len(content_cands), size=2, replace=False)
+                    new_word = LexiconGenerator.compound_concepts(
+                        content_cands[int(c1)], content_cands[int(c2)], profile=prof_site
+                    )
+
+                # 3. Biome-Anchored Root Coinage (20%)
                 elif coin_roll < 0.85 and len(active_local) >= 1:
                     if self.elev[sy, sx] < 0.08:
                         base_pt = np.array([0.85, 0.45, 0.65, 0.55, 0.75, 0.25, 0.85], dtype=np.float32)
@@ -1305,51 +1319,58 @@ class WorldGrid:
                     jittered = np.clip(base_pt + self.rng.normal(0.0, 0.20, size=7), 0.05, 0.95)
                     target_vec = SemanticVector(*jittered)
 
-                    # Semantic saturation: skip if an existing local word already occupies this exact meaning
-                    if not any(target_vec.distance_to(e.vector) < 0.22 for e in active_local):
+                    if not any(target_vec.distance_to(e.vector) < 0.18 for e in active_local):
                         new_phonemes = LexiconGenerator.generate_gestural_root(
-                            profile=prof_site, env=env_site, existing_words=local_pool, rng=self.rng, existing_counts=ext_counts, existing_forms=ext_forms
+                            profile=prof_site, env=env_site, existing_words=local_pool,
+                            rng=self.rng, existing_counts=ext_counts, existing_forms=ext_forms,
                         )
                         if new_phonemes and any(p.is_vowel for p in new_phonemes):
+                            max_fam += 1
                             new_word = Word(
                                 vector=target_vec, phonemes=new_phonemes,
                                 derivation=DerivationRecord(root_family_id=max_fam),
                                 category=LexicalCategory.CONTENT_OPEN, generation_born=self.epoch,
                             )
+
+                # 4. General Cognitive Root Coinage (15%)
                 else:
-                    new_phonemes = LexiconGenerator.generate_gestural_root(
-                        profile=prof_site, env=env_site, existing_words=local_pool, rng=self.rng, existing_counts=ext_counts, existing_forms=ext_forms
-                    )
-                    if new_phonemes and any(p.is_vowel for p in new_phonemes):
-                        coords = [float(np.clip(self.rng.normal(0.5, 0.22), 0.05, 0.95)) for _ in range(7)]
-                        new_word = Word(
-                            vector=SemanticVector(*coords), phonemes=new_phonemes,
-                            derivation=DerivationRecord(root_family_id=max_fam),
-                            category=LexicalCategory.CONTENT_OPEN, generation_born=self.epoch,
+                    coords = [float(np.clip(self.rng.normal(0.5, 0.22), 0.05, 0.95)) for _ in range(7)]
+                    target_vec = SemanticVector(*coords)
+                    if not any(target_vec.distance_to(e.vector) < 0.18 for e in active_local):
+                        new_phonemes = LexiconGenerator.generate_gestural_root(
+                            profile=prof_site, env=env_site, existing_words=local_pool,
+                            rng=self.rng, existing_counts=ext_counts, existing_forms=ext_forms,
                         )
+                        if new_phonemes and any(p.is_vowel for p in new_phonemes):
+                            max_fam += 1
+                            new_word = Word(
+                                vector=target_vec, phonemes=new_phonemes,
+                                derivation=DerivationRecord(root_family_id=max_fam),
+                                category=LexicalCategory.CONTENT_OPEN, generation_born=self.epoch,
+                            )
 
                 if new_word is None:
                     continue
 
+                # Block homophones, near-homophones, duplicate derivations, and synonyms
                 cand_tensor = new_word.tensor[:, :9]
                 cand_plain = new_word.plain_form
                 cand_parents = new_word.derivation.local_parent_ids
                 clash_pool = active_local + self.lexical_manifold[-40:]
                 if any(
                     (cand_parents and e.derivation.local_parent_ids == cand_parents)
-                    or (
-                        new_word.vector.distance_to(e.vector) < 0.15
-                        and len(e.phonemes) > 0
-                        and (e.plain_form == cand_plain or trajectory_distance(cand_tensor, e.tensor[:, :9]) < 0.28)
-                    )
+                    or (len(e.phonemes) > 0 and (e.plain_form == cand_plain or trajectory_distance(cand_tensor, e.tensor[:, :9]) < 0.35))
+                    or new_word.vector.distance_to(e.vector) < 0.16
                     for e in clash_pool
                 ):
                     continue
 
                 self.lexical_manifold.append(new_word)
                 new_idx = len(self.lexical_manifold) - 1
-                if dom_pol is not None and dom_pol._cached_plain_forms is not None:
-                    dom_pol._cached_plain_forms.add(new_word.plain_form)
+                if dom_pol is not None:
+                    if dom_pol._cached_plain_forms is not None:
+                        dom_pol._cached_plain_forms.add(new_word.plain_form)
+                    dom_pol._cached_inv_counts = None
 
                 self._wp_buf = GPUSemanticEngine.ensure_presence_capacity(self._wp_buf, new_idx + 1)
                 d2 = (self._grid_x - sx) ** 2 + (self._grid_y - sy) ** 2

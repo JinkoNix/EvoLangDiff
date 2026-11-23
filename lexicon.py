@@ -68,7 +68,10 @@ def sample_segment(
     c_sum = float(c.sum())
     cand_mat = _ATTRACTOR_MATRIX[idx]
     efforts = segment_effort(cand_mat, env=env)
-    clarities = _attractor_clarities()[idx]
+    clarities = np.array([
+        AcousticEngine.get_auditory_features([np.append(g, 1.0)], env=env).clarity_score
+        for g in cand_mat
+    ], dtype=np.float64)
 
     if c_sum > 0.0 and rng.random() >= (alpha / (c_sum + alpha)):
         # Reuse existing phonemes weighted by usage and clarity-adjusted effort
@@ -80,8 +83,12 @@ def sample_segment(
     active = c > 0.0
     repulsion = np.zeros(len(idx), dtype=np.float64)
     if np.any(active):
-        d_mat = sensory_distance(cand_mat[:, None, :], cand_mat[active][None, :, :])
-        repulsion = np.sum(np.exp(-(d_mat ** 2) / (2.0 * 0.55 ** 2)), axis=1)
+        cand_afs = [AcousticEngine.get_auditory_features([np.append(g, 1.0)], env=env) for g in cand_mat]
+        act_afs = [AcousticEngine.get_auditory_features([np.append(g, 1.0)], env=env) for g in cand_mat[active]]
+        repulsion = np.array([
+            sum(math.exp(-((AcousticEngine.auditory_distance(ca, aa) / 1.05) ** 2)) for aa in act_afs)
+            for ca in cand_afs
+        ], dtype=np.float64)
 
     cost = efforts - 0.38 * clarities + 0.55 * repulsion
     w = np.exp(-(cost - cost.min()) / T)
@@ -146,11 +153,12 @@ class LexiconGenerator:
         def pick_inv(is_v: bool) -> Phoneme:
             return cls.synthesize_resonant_gesture(env, counts, rng) if is_v else cls.synthesize_constriction_gesture(env, counts, rng)
 
-        ref_pool = list(existing_words[-28:]) if existing_words else []
+        ref_pool = list(existing_words[-48:]) if existing_words else []
         ref_data = [
-            (w.tensor[:, :9], AcousticEngine.get_auditory_features(w.tensor))
+            (w.tensor[:, :9], AcousticEngine.get_auditory_features(w.tensor, env=env))
             for w in ref_pool if w.phonemes
         ]
+        lex_scale = 1.0 + 0.35 * math.log1p(len(existing_words) / 30.0) if existing_words else 1.0
 
         candidates: list[list[Phoneme]] = []
         for k in range(18):
@@ -186,7 +194,7 @@ class LexiconGenerator:
         for cand in candidates:
             cand_tensor = np.stack([p.vector for p in cand], axis=0)
             e_cost = word_energy(cand_tensor, profile=profile, env=env)
-            cand_af = AcousticEngine.get_auditory_features(cand_tensor)
+            cand_af = AcousticEngine.get_auditory_features(cand_tensor, env=env)
 
             # Inventory economy: reusing established phonemes avoids acquisition cost
             novel_count = sum(1 for sym_i in readout_batch(cand_tensor[:, :9]) if int(sym_i) not in active_set) if active_set else 0
@@ -202,6 +210,7 @@ class LexiconGenerator:
                     conf_pen += 25.0 * (1.15 - d_aud)
                 if d_traj < 0.70:
                     conf_pen += 20.0 * (0.70 - d_traj)
+            conf_pen *= lex_scale
 
             plain = render_word_trajectory(cand_tensor)[1]
             dup_pen = 30.0 if plain in forms_set else 0.0
@@ -233,7 +242,10 @@ class LexiconGenerator:
         }
         target_anchor = anchor_map.get(derivation_kind, SemanticSpace.PERSON)
 
-        cand_modifiers = [w for w in lang_lexicon if w.id != base_word.id]
+        cand_modifiers = [
+            w for w in lang_lexicon
+            if w.id != base_word.id and w.id not in base_word.derivation.local_parent_ids
+        ]
         if not cand_modifiers:
             return None
         mod_word = min(cand_modifiers, key=lambda w: w.vector.distance_to(target_anchor))
@@ -271,7 +283,7 @@ class LexiconGenerator:
         base_af = AcousticEngine.get_auditory_features(base_word.tensor)
         new_tensor = np.stack([p.vector for p in repaired_p], axis=0)
         new_af = AcousticEngine.get_auditory_features(new_tensor)
-        if AcousticEngine.auditory_distance(new_af, base_af) < 0.55 or new_af.clarity_score < base_af.clarity_score * 0.85:
+        if AcousticEngine.auditory_distance(new_af, base_af) < 0.65 or new_af.clarity_score < base_af.clarity_score * 0.94:
             return None
 
         m_base = Morpheme(base_word.phonemes, root_family_id=base_word.derivation.root_family_id)
@@ -295,6 +307,50 @@ class LexiconGenerator:
             usage_frequency=1.2,
         )
 
+    @classmethod
+    def compound_concepts(
+        cls,
+        w1: Word,
+        w2: Word,
+        profile=None,
+    ) -> Word | None:
+        if w1.id == w2.id or w2.id in w1.derivation.local_parent_ids or w1.id in w2.derivation.local_parent_ids:
+            return None
+
+        h = getattr(profile, "head_directionality", 0.50)
+        p1 = w1.phonemes[:4] if len(w1.phonemes) > 4 else w1.phonemes
+        p2 = w2.phonemes[:4] if len(w2.phonemes) > 4 else w2.phonemes
+        raw_p = (p1 + p2) if h >= 0.50 else (p2 + p1)
+        repaired_p = repair_phonemes(raw_p, profile=profile)
+        if not repaired_p or not any(p.is_vowel for p in repaired_p):
+            return None
+
+        new_vec = w1.vector.blend(w2.vector, weight=0.72)
+        new_tensor = np.stack([p.vector for p in repaired_p], axis=0)
+        new_af = AcousticEngine.get_auditory_features(new_tensor)
+        b1_af = AcousticEngine.get_auditory_features(w1.tensor)
+        b2_af = AcousticEngine.get_auditory_features(w2.tensor)
+
+        if AcousticEngine.auditory_distance(new_af, b1_af) < 0.65 or AcousticEngine.auditory_distance(new_af, b2_af) < 0.65:
+            return None
+        if new_af.clarity_score < min(b1_af.clarity_score, b2_af.clarity_score) * 0.92:
+            return None
+
+        m1 = Morpheme(p1, root_family_id=w1.derivation.root_family_id)
+        m2 = Morpheme(p2, root_family_id=w2.derivation.root_family_id)
+        return Word(
+            vector=new_vec,
+            phonemes=repaired_p,
+            morphemes=[m1, m2] if h >= 0.50 else [m2, m1],
+            derivation=DerivationRecord(
+                root_family_id=w1.derivation.root_family_id,
+                derivation_type=DerivationType.COMPOUND,
+                local_parent_ids=(w1.id, w2.id),
+            ),
+            category=LexicalCategory.CONTENT_OPEN,
+            usage_frequency=1.1,
+        )
+    
     @classmethod
     def populate_proto_lexicon(cls, population: float = 0.50, rng=None, env=None, **kwargs) -> list[Word]:
         rng = _np_rng(rng if rng is not None else kwargs.get("seed"))

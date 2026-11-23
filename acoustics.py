@@ -105,15 +105,19 @@ class AcousticEngine:
         cls,
         phoneme_vectors: Sequence[np.ndarray] | np.ndarray,
         base_f0: float = 120.0,
+        env=None,
     ) -> AuditoryFeatures:
         if phoneme_vectors is None or len(phoneme_vectors) == 0:
             return AuditoryFeatures(np.zeros((1, 16), dtype=np.float32), np.zeros(1), 0.0, 0.0, 0.0, 0.0)
 
+        hum = float(getattr(env, "humidity", 0.50)) if env else 0.50
         arr = np.asarray(phoneme_vectors, dtype=np.float32)
-        key = (arr.tobytes(), round(float(base_f0), 1))
+        key = (arr.tobytes(), round(float(base_f0), 1), round(hum, 2))
         cached = _AF_CACHE.get(key)
         if cached is not None:
             return cached
+
+        arid_damp = 1.0 - 0.30 * max(0.0, 0.45 - hum)
 
         frames_bark: list[np.ndarray] = []
         frames_f0: list[float] = []
@@ -130,6 +134,7 @@ class AcousticEngine:
 
             f1, f2, f3, f4, nasal_damp = cls.tract_to_formants(g)
             f0, v_amp, n_amp, burst = cls.glottal_source_physics(g, base_f0=base_f0)
+            v_amp *= arid_damp
 
             poles = np.array([f1, f2, f3, f4], dtype=np.float32)
             diff_sq = (BARK_CENTERS[:, None] - poles[None, :]) ** 2
@@ -137,9 +142,13 @@ class AcousticEngine:
 
             a_oral = float(min(g[0], g[2], g[4]))
             g6 = float(np.clip(g[6], 0.0, 1.0))
+            g7 = float(np.clip(g[7], 0.0, 1.0))
             oral_open_rad = 0.0 if (g6 > 0.30 and a_oral < 0.12) else min(1.0, (a_oral / 0.18) ** 0.95)
             blade_damp = 0.50 + 0.50 * min(1.0, float(g[2]) / 0.55)
             lip_damp = 0.40 + 0.60 * min(1.0, (float(g[0]) + 0.45 * float(g[1])) / 0.60)
+
+            closure_voicing = math.exp(-((g7 - 0.40) ** 2) / 0.025) * (1.0 - min(1.0, a_oral / 0.14)) * (1.0 - g6) * arid_damp
+            voice_bar = closure_voicing * 1.15 * np.exp(-((BARK_CENTERS - 160.0) ** 2) / (2.0 * 90.0 ** 2))
 
             nasal_murmur = g6 * v_amp * (
                 3.10 * np.exp(-((BARK_CENTERS - 250.0) ** 2) / (2.0 * 115.0 ** 2)) +
@@ -149,20 +158,32 @@ class AcousticEngine:
             anterior_jet = min(1.0, float(g[0]) / 0.50) * min(1.0, float(g[4]) / 0.40) * max(0.30, min(1.0, (0.80 - float(g[5])) / 0.30))
             sibilant_peak = 1.85 * anterior_jet * np.exp(-((BARK_CENTERS - 2700.0) ** 2) / (2.0 * 520.0 ** 2))
             noise_profile = (0.35 + 0.45 * (BARK_CENTERS / 2000.0)) + sibilant_peak
-            burst_profile = np.where(BARK_CENTERS > 1600.0, 1.8, 0.35)
+
+            lab_w = math.exp(-((float(g[0]) / 0.15) ** 2))
+            cor_w = math.exp(-((float(g[2]) / 0.15) ** 2))
+            dor_w = math.exp(-((float(g[4]) / 0.15) ** 2))
+            glot_w = max(0.0, 1.0 - min(1.0, lab_w + cor_w + dor_w))
+            w_sum = lab_w + cor_w + dor_w + glot_w + 1e-5
+            burst_profile = (
+                lab_w * np.exp(-((BARK_CENTERS - 800.0) ** 2) / (2.0 * 480.0 ** 2)) +
+                cor_w * np.exp(-((BARK_CENTERS - 2700.0) ** 2) / (2.0 * 600.0 ** 2)) +
+                dor_w * np.exp(-((BARK_CENTERS - 1650.0) ** 2) / (2.0 * 450.0 ** 2)) +
+                glot_w * 0.65
+            ) * (1.85 / w_sum)
 
             bark_frame = (
                 v_amp * (1.45 * oral_open_rad * blade_damp * lip_damp * transfer) +
+                voice_bar +
                 nasal_murmur +
                 n_amp * (0.78 * noise_profile) +
                 burst * (0.85 * burst_profile)
             )
             seg_barks.append(bark_frame)
 
-            total_periodic += v_amp * n_frames
+            total_periodic += (v_amp + 0.5 * closure_voicing) * n_frames
             total_aperiodic += (n_amp + burst) * n_frames
 
-            f0_val = f0 if v_amp > 0.06 else 0.0
+            f0_val = f0 if (v_amp > 0.06 or closure_voicing > 0.30) else 0.0
             for _ in range(n_frames):
                 frames_bark.append(bark_frame)
                 frames_f0.append(f0_val)
@@ -191,8 +212,7 @@ class AcousticEngine:
             mean_novelty = 1.0
 
         raw_clarity = (mean_power * 1.6) + (peak_contrast * 2.0) + (temporal_flux * 4.2)
-        clarity = raw_clarity * (0.35 + 0.65 * mean_novelty)
-        clarity_bounded = float(np.clip(clarity, 0.05, 10.0))
+        clarity_bounded = float(np.clip(raw_clarity * (0.35 + 0.65 * mean_novelty), 0.05, 10.0))
         harmonicity = float(total_periodic / (total_periodic + total_aperiodic + 1e-5))
 
         res = AuditoryFeatures(
