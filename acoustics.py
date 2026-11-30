@@ -283,78 +283,156 @@ class AcousticEngine:
     # -------------------------------------------------------------------------
 
     @classmethod
+    def _resonator_coeffs(cls, freq: float, bw: float) -> tuple[np.ndarray, np.ndarray]:
+        f = max(60.0, min(cls.SAMPLE_RATE * 0.45, float(freq)))
+        b = max(35.0, float(bw))
+        r = math.exp(-math.pi * b / cls.SAMPLE_RATE)
+        a1 = -2.0 * r * math.cos(2.0 * math.pi * f / cls.SAMPLE_RATE)
+        a2 = r * r
+        b0 = 1.0 + a1 + a2
+        return np.array([b0], dtype=np.float64), np.array([1.0, a1, a2], dtype=np.float64)
+
+    @classmethod
     def synthesize_wav_pcm(
         cls,
         phoneme_vectors: Sequence[np.ndarray] | np.ndarray,
-        base_f0: float = 120.0
+        base_f0: float = 120.0,
     ) -> bytes:
         """
-        Generates standard 16-bit 16kHz mono RIFF/WAVE audio bytes directly from 10D vectors.
-        Run only on-demand when a user inspects or clicks a word in the browser UI.
+        Klatt-style cascade (F3 -> F2 -> F1) + parallel nasal & frication IIR formant
+        synthesizer with coarticulated parameter ramps across phonemes.
         """
         if phoneme_vectors is None or len(phoneme_vectors) == 0:
             return cls._pack_wav_header(np.zeros(0, dtype=np.int16))
 
-        audio_chunks: list[np.ndarray] = []
-        phase = 0.0
+        try:
+            from scipy.signal import lfilter
+            has_lfilter = True
+        except ImportError:
+            has_lfilter = False
 
-        for vec in phoneme_vectors:
+        arr = np.asarray(phoneme_vectors, dtype=np.float32)
+        n_segs = len(arr)
+        hop = 64  # 4 ms sub-frames at 16 kHz
+        rng = np.random.default_rng(1337)
+
+        # Build per-segment acoustic targets
+        seg_targets = []
+        for vec in arr:
             g = vec[:9]
-            duration = max(0.03, min(0.60, float(vec[9]) * 0.12))
-            n_samples = int(duration * cls.SAMPLE_RATE)
-            if n_samples <= 0:
-                continue
-
+            dur = max(0.040, min(0.55, float(vec[9]) * 0.115))
             f1, f2, f3, _, nasal_damp = cls.tract_to_formants(g)
             f0, v_amp, n_amp, burst = cls.glottal_source_physics(g, base_f0=base_f0)
+            g6 = float(np.clip(g[6], 0.0, 1.0))
 
-            t = np.linspace(0.0, duration, n_samples, endpoint=False, dtype=np.float32)
-
-            # 1. Periodic Glottal Pulse Generator (Rosenberg Pulse)
-            if v_amp > 0.05:
-                pitch_period = cls.SAMPLE_RATE / max(50.0, f0)
-                phase_arr = (np.arange(n_samples, dtype=np.float32) + phase) % pitch_period
-                duty = 0.42 * pitch_period
-                glottal = np.where(phase_arr < duty, 0.5 * (1.0 - np.cos(np.pi * phase_arr / duty)), 0.0)
-                phase = (phase + n_samples) % pitch_period
+            # Place-dependent noise center for fricatives / stop bursts
+            if float(g[0]) < 0.20:
+                f_noise = 1150.0
+            elif float(g[2]) < 0.20:
+                f_noise = 2800.0 if float(g[5]) < 0.35 else 4400.0
+            elif float(g[4]) < 0.20:
+                f_noise = 1650.0
             else:
-                glottal = np.zeros(n_samples, dtype=np.float32)
+                f_noise = 1400.0
 
-            # 2. Aperiodic Turbulence & Plosive Bursts
-            noise = np.random.normal(0.0, 1.0, n_samples).astype(np.float32) * (n_amp * 0.40)
-            if burst > 0.05:
-                # Plosive burst transient in initial 12 ms
-                burst_len = min(n_samples, int(0.012 * cls.SAMPLE_RATE))
-                burst_env = np.linspace(1.0, 0.0, burst_len, dtype=np.float32) ** 2
-                noise[:burst_len] += np.random.normal(0.0, 1.0, burst_len).astype(np.float32) * (burst * 0.90) * burst_env
+            is_stop = (burst > 0.35 and v_amp < 0.25)
+            n_frames = max(3, int(round((dur * cls.SAMPLE_RATE) / hop)))
+            seg_targets.append((n_frames, f0, f1, f2, f3, v_amp, n_amp, burst, g6, nasal_damp, f_noise, is_stop))
 
-            source = glottal * v_amp + noise
+        # Expand into smooth 4 ms coarticulated control frames
+        tracks = []
+        for s_i, (nf, f0, f1, f2, f3, v_a, n_a, brst, g6, nd, f_ns, is_stp) in enumerate(seg_targets):
+            nxt = seg_targets[s_i + 1] if (s_i + 1 < n_segs) else None
+            ramp_len = max(1, nf // 3)
+            for k in range(nf):
+                if is_stp:
+                    # Brief closure silence followed by crisp release burst
+                    if k < nf - 3:
+                        t_v, t_n, t_b = v_a * 0.15, 0.01, 0.0
+                    else:
+                        t_v, t_n, t_b = v_a * 0.4, max(n_a, 0.35), brst
+                else:
+                    t_v, t_n, t_b = v_a, n_a, (brst * 0.6 if k < 2 else 0.0)
 
-            # 3. Formant Resonance Oscillators (F1, F2, F3)
-            sig = np.zeros(n_samples, dtype=np.float32)
-            for f_pole, gain in zip((f1, f2, f3), (1.0, 0.70, 0.40)):
-                damp = 0.05 * (f_pole / 1000.0)
-                sig += np.sin(2.0 * np.pi * f_pole * t, dtype=np.float32) * np.exp(-damp * t * cls.SAMPLE_RATE * 0.001) * gain
+                # Smooth coarticulatory ramp into next phoneme's F0..F3
+                if nxt is not None and k >= nf - ramp_len:
+                    alpha = (k - (nf - ramp_len) + 1) / float(ramp_len + 1) * 0.45
+                    cf0 = (1.0 - alpha) * f0 + alpha * nxt[1]
+                    cf1 = (1.0 - alpha) * f1 + alpha * nxt[2]
+                    cf2 = (1.0 - alpha) * f2 + alpha * nxt[3]
+                    cf3 = (1.0 - alpha) * f3 + alpha * nxt[4]
+                else:
+                    cf0, cf1, cf2, cf3 = f0, f1, f2, f3
 
-            chunk = (source + sig * source * 0.85) * nasal_damp
-            audio_chunks.append(chunk)
+                tracks.append((cf0, cf1, cf2, cf3, t_v, t_n, t_b, g6, nd, f_ns))
 
-        if not audio_chunks:
-            return cls._pack_wav_header(np.zeros(0, dtype=np.int16))
+        # If clicking a single isolated voiceless stop, add a brief release puff so it's audible
+        if n_segs == 1 and seg_targets[0][11]:
+            _, f0, f1, f2, f3, _, _, brst, g6, nd, f_ns, _ = seg_targets[0]
+            for k in range(6):
+                tracks.append((f0, 500.0, 1500.0, 2500.0, 0.25 * (1.0 - k / 6.0), 0.20, 0.0, 0.0, 1.0, f_ns))
 
-        full_signal = np.concatenate(audio_chunks)
+        # Synthesize sample-level Rosenberg glottal source + noise
+        n_frames_tot = len(tracks)
+        n_samples = n_frames_tot * hop
+        glottal_src = np.zeros(n_samples, dtype=np.float64)
+        noise_src = rng.normal(0.0, 1.0, n_samples).astype(np.float64)
 
-        # Smooth edges to prevent clicks
-        fade_len = min(120, len(full_signal))
-        if fade_len > 0:
-            fade_in = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
-            fade_out = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
-            full_signal[:fade_len] *= fade_in
-            full_signal[-fade_len:] *= fade_out
+        phase = 0.0
+        for fr_i, (cf0, _, _, _, tv, tn, tb, _, _, _) in enumerate(tracks):
+            s0, s1 = fr_i * hop, (fr_i + 1) * hop
+            if tv > 0.02:
+                jittered_f0 = cf0 * (1.0 + float(rng.normal(0.0, 0.004)))
+                inc = jittered_f0 / cls.SAMPLE_RATE
+                ph = (phase + np.arange(hop, dtype=np.float64) * inc) % 1.0
+                phase = float((phase + hop * inc) % 1.0)
+                open_q = 0.48
+                pulse = np.where(ph < open_q, 0.5 * (1.0 - np.cos(math.pi * ph / open_q)), 0.0)
+                # Center and add breathiness
+                glottal_src[s0:s1] = (pulse - 0.24) * tv
+            noise_src[s0:s1] *= (tn * 0.42 + tb * 0.95)
 
-        # Peak normalize to 16-bit integer range
-        peak = float(np.max(np.abs(full_signal))) + 1e-5
-        scaled = np.int16((full_signal / peak) * 27000)
+        # Lip-radiation pre-emphasis on glottal pulse (+6 dB/oct)
+        glottal_rad = np.empty_like(glottal_src)
+        glottal_rad[0] = glottal_src[0]
+        glottal_rad[1:] = glottal_src[1:] - 0.85 * glottal_src[:-1]
+
+        out = np.zeros(n_samples, dtype=np.float64)
+        if has_lfilter:
+            zi1 = np.zeros(2, dtype=np.float64)
+            zi2 = np.zeros(2, dtype=np.float64)
+            zi3 = np.zeros(2, dtype=np.float64)
+            zi_nas = np.zeros(2, dtype=np.float64)
+            zi_fr = np.zeros(2, dtype=np.float64)
+            b_nas, a_nas = cls._resonator_coeffs(265.0, 110.0)
+
+            for fr_i, (_, cf1, cf2, cf3, _, _, _, g6, nd, f_ns) in enumerate(tracks):
+                s0, s1 = fr_i * hop, (fr_i + 1) * hop
+                g_blk = glottal_rad[s0:s1]
+                n_blk = noise_src[s0:s1]
+
+                b3, a3 = cls._resonator_coeffs(cf3, 250.0)
+                b2, a2 = cls._resonator_coeffs(cf2, 140.0)
+                b1, a1 = cls._resonator_coeffs(cf1, 85.0)
+                bf, af = cls._resonator_coeffs(f_ns, 650.0)
+
+                y3, zi3 = lfilter(b3, a3, g_blk, zi=zi3)
+                y2, zi2 = lfilter(b2, a2, y3, zi=zi2)
+                y1, zi1 = lfilter(b1, a1, y2, zi=zi1)
+                y_nas, zi_nas = lfilter(b_nas, a_nas, g_blk, zi=zi_nas)
+                y_fr, zi_fr = lfilter(bf, af, n_blk, zi=zi_fr)
+
+                out[s0:s1] = (y1 * nd * (1.0 - 0.35 * g6)) + (y_nas * g6 * 1.35) + (y_fr * 0.75)
+        else:
+            out = glottal_rad + noise_src
+
+        fade = min(100, len(out) // 4)
+        if fade > 0:
+            out[:fade] *= np.linspace(0.0, 1.0, fade)
+            out[-fade:] *= np.linspace(1.0, 0.0, fade)
+
+        peak = float(np.max(np.abs(out))) + 1e-5
+        scaled = np.int16(np.clip((out / peak) * 27000.0, -32767, 32767))
         return cls._pack_wav_header(scaled)
 
     @classmethod

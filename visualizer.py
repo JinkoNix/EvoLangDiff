@@ -49,7 +49,13 @@ class DiffusionSimulationState:
         h_max = np.max(self.grid.hegemony, axis=-1)
         h_sum = np.sum(self.grid.hegemony, axis=-1, keepdims=True)
         h_norm = np.where(h_sum > 0.01, self.grid.hegemony / np.maximum(0.01, h_sum), 0.0)
-        dom_hegemony = np.where(h_max >= 0.05, np.argmax(self.grid.hegemony, axis=-1), -1)
+        dom_ch = np.where(h_max >= 0.05, np.argmax(self.grid.hegemony, axis=-1), -1)
+        name_map = {p.id: p.name or f"Polity #{p.id}" for p in self.grid.polities}
+
+        ch_lut = np.full(self.grid.hegemony.shape[-1], -1, dtype=np.int32)
+        for p in self.grid.polities:
+            ch_lut[p.channel_idx] = p.id
+        dom_hegemony = np.where(dom_ch >= 0, ch_lut[np.maximum(0, dom_ch)], -1)
 
         has_pop = (self.grid.pop > 0.008) & (self.grid.elev > 0.0)
         if has_pop.any() and len(self.grid.polities) > 0:
@@ -72,9 +78,14 @@ class DiffusionSimulationState:
                 "prestige": round(p.prestige, 2),
                 "color": p.color,
                 "government_type": p.government_type,
+                "dominant_focus": p.dominant_focus,
+                "focuses": {k: round(v, 2) for k, v in p.focuses.items()},
+                "militia_power": round(p.militia_power, 2),
+                "scarcity_pressure": round(p.scarcity_pressure, 2),
                 "centralization": round(p.centralization, 2),
-                "institutionalization": round(min(1.0, 0.25 + 0.45 * p.centralization + (0.30 if p.is_standardized else 0.0)), 2),
+                "institutionalization": round(min(1.0, 0.12 + 0.68 * p.centralization + (0.20 if p.is_standardized else 0.0)), 2),
                 "is_standardized": p.is_standardized,
+                "standard_tier": p.standard_tier,
                 "standard_epoch": p.standard_epoch,
             }
             for p in self.grid.polities
@@ -93,6 +104,7 @@ class DiffusionSimulationState:
             "rivers": self.grid.river_paths,
             "lakes": [lk.to_dict() for lk in self.grid.lakes],
             "new_city_events": pending_city_events,
+            "contracts": [c.to_dict(name_map, epoch=self.grid.epoch) for c in getattr(self.grid, "contracts", [])],
         }
         return meta, dom_hegemony, dom_strength
 
@@ -112,6 +124,7 @@ class DiffusionSimulationState:
                 "vegetation": np.round(g.veg, 2).tolist(),
                 "fauna": np.round(g.fauna, 2).tolist(),
                 "permeability": np.round(g.permeability, 2).tolist(),
+                "scarcity": np.round(g.scarcity, 3).tolist(),
                 "attention": np.round(g.attention, 2).tolist(),
                 "complexity": np.round(g.typology[..., 2], 2).tolist(),
                 "head_directionality": np.round(g.typology[..., 0], 2).tolist(),
@@ -133,20 +146,21 @@ class DiffusionSimulationState:
                 dom_hegemony.astype(np.float32), dom_strength.astype(np.float32),
                 g.attention[..., 0], g.attention[..., 1], g.attention[..., 2],
                 g.attention[..., 3], g.attention[..., 4], g.attention[..., 5], g.attention[..., 6],
+                g.scarcity,
             ], axis=0).astype(np.float32, copy=False)
 
         header = json.dumps(meta, default=str).encode("utf-8")
         pad = (-len(header)) & 3
         return struct.pack("<I", len(header)) + header + (b"\x00" * pad) + planes.tobytes()
 
-    def probe_coordinate(self, x: int, y: int) -> dict:
+    def probe_coordinate(self, x: float, y: float) -> dict:
         with self.lock:
             return DialectProbe.evoke_pixel_dialect(self.grid, x=x, y=y, epoch=self.grid.epoch)
 
     def get_audio_wav(
         self,
-        x: int | None = None,
-        y: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
         word_id: int | None = None,
         phoneme: str | None = None,
         stage_idx: int | None = None,
@@ -165,7 +179,12 @@ class DiffusionSimulationState:
                 return b""
 
             if word_id is not None and x is not None and y is not None:
-                cache_words = self.grid._probe_words_cache.get((x, y, self.grid.epoch))
+                xf = float(np.clip(x, 0.0, self.grid.W - 1.0))
+                yf = float(np.clip(y, 0.0, self.grid.H - 1.0))
+                cache_words = (
+                    self.grid._probe_words_cache.get((round(xf, 2), round(yf, 2), self.grid.epoch))
+                    or self.grid._probe_words_cache.get((int(round(xf)), int(round(yf)), self.grid.epoch))
+                )
                 w = cache_words.get(word_id) if cache_words else None
 
                 if w is not None:
@@ -180,15 +199,18 @@ class DiffusionSimulationState:
                 if stage_idx is not None and 0 <= stage_idx < len(w_base.history):
                     return AcousticEngine.synthesize_wav_pcm(list(w_base.history[stage_idx].tensor), base_f0=120.0)
 
-                h_vec = self.grid.hegemony[y, x]
-                dom_id = int(np.argmax(h_vec)) if float(np.max(h_vec)) >= 0.25 else -1
-                dom_pol = next((p for p in self.grid.polities if p.id == dom_id), None)
+                h_vec = self.grid._bilerp(self.grid.hegemony, xf, yf)
+                ch_map = self.grid._channel_to_polity()
+                dom_ch = int(np.argmax(h_vec)) if float(np.max(h_vec)) >= 0.25 else -1
+                dom_pol = ch_map.get(dom_ch)
                 base_ph = dom_pol.lexicon_phonemes.get(w_base.id, w_base.phonemes) if dom_pol else w_base.phonemes
 
-                phi = self.grid.phonetic_bias[y, x] + self.grid.phonetic_drift_field[y, x]
+                phi = self.grid._bilerp(self.grid.phonetic_bias, xf, yf) + self.grid._bilerp(self.grid.phonetic_drift_field, xf, yf)
                 phi_v = phi.copy()
                 phi_v[7], phi_v[8] = 0.0, 0.0
-                warped = [Phoneme(np.clip(p.g + (phi_v if p.is_vowel else phi), 0.0, 1.0), duration=p.duration) for p in base_ph]
+                phi_c = phi.copy()
+                phi_c[4] *= 0.25
+                warped = [Phoneme(np.clip(p.g + (phi_v if p.is_vowel else phi_c), 0.0, 1.0), duration=p.duration) for p in base_ph]
                 repaired = repair_phonemes(warped)
                 if repaired:
                     return AcousticEngine.synthesize_wav_pcm([p.vector for p in repaired], base_f0=120.0)
@@ -239,8 +261,8 @@ class EvoLangDiffHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/audio":
             params = parse_qs(parsed.query)
             wav = STATE.get_audio_wav(
-                x=int(params["x"][0]) if "x" in params else None,
-                y=int(params["y"][0]) if "y" in params else None,
+                x=float(params["x"][0]) if "x" in params else None,
+                y=float(params["y"][0]) if "y" in params else None,
                 word_id=int(params["word_id"][0]) if "word_id" in params else None,
                 phoneme=params["phoneme"][0] if "phoneme" in params else None,
                 stage_idx=int(params["stage_idx"][0]) if "stage_idx" in params else None,
@@ -257,8 +279,17 @@ class EvoLangDiffHandler(BaseHTTPRequestHandler):
                     self.wfile.write(f.read())
             else:
                 self.wfile.write(b"<h1>index.html not found.</h1>")
-        else:
-            self.send_error(404, "Endpoint not found")
+        elif parsed.path in ("/app.js", "/map_renderer.js"):
+            base = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+            js_p = os.path.join(base, parsed.path.lstrip("/"))
+            if os.path.exists(js_p):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.end_headers()
+                with open(js_p, "rb") as f:
+                    self.wfile.write(f.read())
+            else:
+                self.send_error(404, "Script not found")
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -274,13 +305,16 @@ class EvoLangDiffHandler(BaseHTTPRequestHandler):
             STATE.step(int(data.get("epochs", 1)))
             self._send_binary(STATE.get_grid_state_bin())
         elif parsed.path == "/api/probe":
-            res = STATE.probe_coordinate(int(data.get("x", 0)), int(data.get("y", 0)))
+            res = STATE.probe_coordinate(float(data.get("x", 0)), float(data.get("y", 0)))
             self._set_json()
             self.wfile.write(json.dumps(res, default=str).encode("utf-8"))
         elif parsed.path == "/api/audio":
             wav = STATE.get_audio_wav(
-                x=data.get("x"), y=data.get("y"), word_id=data.get("word_id"),
-                phoneme=data.get("phoneme"), stage_idx=data.get("stage_idx"),
+                x=float(data["x"]) if data.get("x") is not None else None,
+                y=float(data["y"]) if data.get("y") is not None else None,
+                word_id=data.get("word_id"),
+                phoneme=data.get("phoneme"),
+                stage_idx=data.get("stage_idx"),
             )
             self._send_audio_wav(wav)
         else:

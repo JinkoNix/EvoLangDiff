@@ -1,6 +1,6 @@
 """
 translator.py — Balanced Continuous Part-of-Speech Simplex, Dense Prototype Anchors,
-and Clean Semantic Glossing (No spurious polar adjective spam).
+and Clean Semantic Glossing with Frozen Snapshot Etymology Support.
 Part of the EvoLangDiff Engine.
 """
 
@@ -224,13 +224,13 @@ class SemanticTranslator:
     @classmethod
     def get_pos(cls, vector: SemanticVector) -> str:
         c, a, v, p, d, s, e = vector.coords
-    
+
         score_noun = 2.60 * c + 0.50 * a - 0.60 * d
         score_verb = 1.80 * d + 0.80 * p + 1.00 * a - 1.20 * c
-        qual_salience = max(abs(v - 0.50), abs(p - 0.50), abs(e - 0.50))
-        score_adj = 2.10 * qual_salience + 0.60 * (1.0 - d) + 0.40 * (1.0 - a) - 0.80 * c
-        score_particle = 3.20 * vector.grammaticality_index
-    
+        qual_salience = max(abs(v - 0.50), 0.90 * abs(p - 0.50), 0.70 * abs(e - 0.50))
+        score_adj = 3.10 * qual_salience + 0.65 * (1.0 - d) + 0.40 * (1.0 - a) - 0.85 * c
+        score_particle = 2.95 * vector.grammaticality_index
+
         scores = [
             (score_verb, "Verb"),
             (score_noun, "Noun"),
@@ -241,11 +241,6 @@ class SemanticTranslator:
 
     @classmethod
     def translate_vector_compositional(cls, vector: SemanticVector, target_pos: str | None = None) -> str:
-        """
-        Translates a 7D semantic vector directly to its closest prototype anchor.
-        Only attaches an adjective if the vector exhibits an extreme, defining outlier
-        deviation (|delta| >= 0.40), completely avoiding spurious adjective spam.
-        """
         pos = target_pos or cls.get_pos(vector)
 
         if pos == "Verb":
@@ -263,11 +258,9 @@ class SemanticTranslator:
         base_gloss = word_list[best_idx]
         min_dist = math.sqrt(float(dists_sq[best_idx]))
 
-        # Normal conceptual radius: clean direct prototype noun/verb
         if min_dist < 0.32 or pos != "Noun":
             return base_gloss
 
-        # Only extreme, defining outliers (|mag| >= 0.40) trigger descriptors
         anchor_coords = mat[best_idx]
         delta = vector.data - anchor_coords
         max_dim = int(np.argmax(np.abs(delta)))
@@ -298,28 +291,36 @@ class SemanticTranslator:
         base_gloss = cls.translate_vector_compositional(word.vector, target_pos=word_pos)
         deriv = word.derivation
 
-        # Transparent morphological compound glossing
-        if deriv.derivation_type == DerivationType.COMPOUND and len(deriv.local_parent_ids) >= 2 and lang:
-            parent_glosses = []
-            for pid in deriv.local_parent_ids:
-                p_word = lang.words.get(pid)
-                if p_word and p_word.id != word.id:
-                    p_pos = "Particle" if p_word.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(p_word.vector)
-                    parent_glosses.append(cls.translate_vector_compositional(p_word.vector, target_pos=p_pos))
+        if deriv.derivation_type == DerivationType.COMPOUND:
+            if len(deriv.parent_snapshots) >= 2:
+                g0, g1 = deriv.parent_snapshots[0].gloss_at_coinage, deriv.parent_snapshots[1].gloss_at_coinage
+                if g0 != g1:
+                    compound_label = f"{g0}+{g1}"
+                    return f"{compound_label} ({base_gloss})" if base_gloss not in (g0, g1) else compound_label
+            if len(deriv.local_parent_ids) >= 2 and lang:
+                parent_glosses = []
+                for pid in deriv.local_parent_ids:
+                    p_word = lang.words.get(pid)
+                    if p_word and p_word.id != word.id:
+                        p_pos = "Particle" if p_word.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(p_word.vector)
+                        parent_glosses.append(cls.translate_vector_compositional(p_word.vector, target_pos=p_pos))
+                if len(parent_glosses) >= 2 and parent_glosses[0] != parent_glosses[1]:
+                    compound_label = f"{parent_glosses[0]}+{parent_glosses[1]}"
+                    return f"{compound_label} ({base_gloss})" if base_gloss not in parent_glosses else compound_label
 
-            if len(parent_glosses) >= 2 and parent_glosses[0] != parent_glosses[1]:
-                compound_label = f"{parent_glosses[0]}+{parent_glosses[1]}"
-                return f"{compound_label} ({base_gloss})" if base_gloss not in parent_glosses else compound_label
-
-        elif deriv.derivation_type == DerivationType.AFFIXATION and len(deriv.local_parent_ids) >= 2 and lang:
-            stem_w = lang.words.get(deriv.local_parent_ids[0])
-            affix_w = lang.words.get(deriv.local_parent_ids[1])
-            if stem_w and affix_w:
-                s_pos = "Particle" if stem_w.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(stem_w.vector)
-                a_pos = "Particle" if affix_w.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(affix_w.vector)
-                stem_g = cls.translate_vector_compositional(stem_w.vector, target_pos=s_pos)
-                affix_g = cls.translate_vector_compositional(affix_w.vector, target_pos=a_pos)
+        elif deriv.derivation_type == DerivationType.AFFIXATION:
+            if len(deriv.parent_snapshots) >= 2:
+                stem_g, affix_g = deriv.parent_snapshots[0].gloss_at_coinage, deriv.parent_snapshots[1].gloss_at_coinage
                 return f"{stem_g}+{affix_g} ({base_gloss})"
+            if len(deriv.local_parent_ids) >= 2 and lang:
+                stem_w = lang.words.get(deriv.local_parent_ids[0])
+                affix_w = lang.words.get(deriv.local_parent_ids[1])
+                if stem_w and affix_w:
+                    s_pos = "Particle" if stem_w.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(stem_w.vector)
+                    a_pos = "Particle" if affix_w.category == LexicalCategory.FUNCTIONAL_CLOSED else cls.get_pos(affix_w.vector)
+                    stem_g = cls.translate_vector_compositional(stem_w.vector, target_pos=s_pos)
+                    affix_g = cls.translate_vector_compositional(affix_w.vector, target_pos=a_pos)
+                    return f"{stem_g}+{affix_g} ({base_gloss})"
 
         return base_gloss
 

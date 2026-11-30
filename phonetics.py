@@ -430,10 +430,13 @@ def parse_sonority_prosody(
     trajectories, nuc_durs = [], []
     for k, (st, en) in enumerate(syl_slices):
         pk = peaks[min(k, len(peaks) - 1)]
-        f0 = 1.50 * (float(X[pk - 1, 7]) - 0.40) if pk > st else 0.0
-        f1 = f0 + (0.35 if k == stressed_idx else 0.0)
-        coda_g7 = float(X[en - 1, 7]) if en - 1 > pk else 0.40
-        f2 = f0 + 0.90 * (0.40 - coda_g7) - 0.15
+        v_reg = 2.20 * (float(X[pk, 7]) - 0.40)
+        v_cont = 1.80 * (float(X[pk, 8]) - 0.50)
+        onset_pert = 1.35 * (float(X[pk - 1, 7]) - 0.40) if pk > st else 0.0
+        coda_pert = 0.95 * (0.40 - float(X[en - 1, 7])) if en - 1 > pk else 0.0
+        f0 = v_reg + onset_pert - 0.5 * v_cont
+        f1 = v_reg + (0.30 if k == stressed_idx else 0.0)
+        f2 = v_reg + coda_pert + 0.7 * v_cont - 0.10
         trajectories.append((round(f0, 2), round(f1, 2), round(f2, 2)))
         nuc_durs.append(float(taus[pk]))
 

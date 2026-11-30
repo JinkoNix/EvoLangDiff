@@ -1,12 +1,13 @@
 """
 gpu_accelerator.py — Vectorized & GPU Acceleration Engine for EvoLang.
 Includes batched 7D semantic filtering, Perceptual Listener Wells,
-and GPU-resident 3D word-presence reaction-diffusion.
+GPU-resident 3D word-presence reaction-diffusion, and continuous float lookup.
 Part of the EvoLangDiff Engine.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Sequence, Tuple
 import numpy as np
 
@@ -44,10 +45,6 @@ class GPUSemanticEngine:
         wells_mu: np.ndarray,
         wells_weights: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """
-        Maps continuous speech tokens into attractor wells with probabilistic
-        boundary entropy calculation.
-        """
         if cls.has_cuda:
             t_t = _as_f32_tensor(tokens_coords, cls.device)
             w_mu = _as_f32_tensor(wells_mu, cls.device)
@@ -134,10 +131,6 @@ class GPUSemanticEngine:
         best_idx = int(np.argmin(dists))
         return best_idx, float(dists[best_idx])
 
-    # -------------------------------------------------------------------------
-    # GPU-RESIDENT 3D WORD PRESENCE REACTION-DIFFUSION
-    # -------------------------------------------------------------------------
-
     @classmethod
     def alloc_presence_buffer(cls, capacity: int, h: int, w: int):
         if HAS_TORCH:
@@ -192,6 +185,35 @@ class GPUSemanticEngine:
         return buf[:n, y, x].copy()
 
     @classmethod
+    def get_presence_column_interp(cls, buf, n_words: int, x: float, y: float) -> np.ndarray:
+        """Bilinearly interpolated word presence column at arbitrary float coordinates (x, y)."""
+        n = min(int(n_words), int(buf.shape[0]))
+        if n <= 0:
+            return np.zeros((0,), dtype=np.float32)
+        _, H, W = buf.shape
+        xf = float(np.clip(x, 0.0, W - 1.0))
+        yf = float(np.clip(y, 0.0, H - 1.0))
+        x0, y0 = int(math.floor(xf)), int(math.floor(yf))
+        x1, y1 = min(W - 1, x0 + 1), min(H - 1, y0 + 1)
+        fx, fy = xf - x0, yf - y0
+
+        if HAS_TORCH and isinstance(buf, torch.Tensor):
+            col = (
+                buf[:n, y0, x0] * ((1.0 - fx) * (1.0 - fy))
+                + buf[:n, y0, x1] * (fx * (1.0 - fy))
+                + buf[:n, y1, x0] * ((1.0 - fx) * fy)
+                + buf[:n, y1, x1] * (fx * fy)
+            )
+            return col.detach().cpu().numpy()
+
+        return (
+            buf[:n, y0, x0] * ((1.0 - fx) * (1.0 - fy))
+            + buf[:n, y0, x1] * (fx * (1.0 - fy))
+            + buf[:n, y1, x0] * ((1.0 - fx) * fy)
+            + buf[:n, y1, x1] * (fx * fy)
+        ).astype(np.float32, copy=False)
+
+    @classmethod
     def step_word_presence(
         cls,
         buf,
@@ -238,7 +260,6 @@ class GPUSemanticEngine:
                 U[active] = U_new
             return
 
-        # NumPy 2-face flux fallback (no 3D np.pad allocation)
         U = buf[:n]
         m = land_mask_2d.astype(np.float32)
         wN = 0.5 * (D_2d[:-1, :] + D_2d[1:, :]) * m[:-1, :] * m[1:, :]

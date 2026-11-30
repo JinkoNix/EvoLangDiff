@@ -237,7 +237,7 @@ class Word:
     __slots__ = (
         'id', 'vector', '_phonemes', '_morphemes',
         'derivation', 'usage_frequency', 'category', 'generation_born',
-        'epochs_idle', 'senses', '_form', '_plain_form',
+        'origin_polity_id', 'epochs_idle', 'senses', '_form', '_plain_form',
         '_cached_cost', '_cost_env_key', 'is_archaic', 'replaced_by_id',
         '_history'
     )
@@ -255,6 +255,7 @@ class Word:
         usage_frequency: float = 1.0,
         category: LexicalCategory = LexicalCategory.CONTENT_OPEN,
         generation_born: int = 0,
+        origin_polity_id: int | None = None,
         senses: Sequence[SemanticVector] | tuple[SemanticVector, ...] | None = None,
         is_ephemeral: bool = False,
         is_archaic: bool = False,
@@ -289,6 +290,7 @@ class Word:
         self.usage_frequency = max(0.01, float(usage_frequency))
         self.category = category
         self.generation_born = int(generation_born)
+        self.origin_polity_id = origin_polity_id
         self.epochs_idle = 0
         self.senses = senses if isinstance(senses, tuple) else (tuple(senses) if senses else (self.vector,))
 
@@ -318,7 +320,7 @@ class Word:
         epoch: int,
         new_phonemes: Sequence[Phoneme],
         event: str = "Phonetic Drift",
-        min_divergence: float = 0.08,
+        min_divergence: float = 0.04,
         force: bool = False,
     ) -> bool:
         if not new_phonemes:
@@ -327,7 +329,7 @@ class Word:
         if not force and self._history:
             last_tensor = self._history[-1].tensor
             div = trajectory_distance(last_tensor[:, :9], new_tensor[:, :9])
-            if div < min_divergence and (epoch - self._history[-1].epoch) < 30:
+            if div < min_divergence and len(last_tensor) == len(new_tensor):
                 return False
         self._history.append(PhoneticHistoryEntry(epoch=epoch, tensor=new_tensor, event=event))
         return True
@@ -451,6 +453,7 @@ class Word:
             usage_frequency=self.usage_frequency,
             category=self.category,
             generation_born=self.generation_born,
+            origin_polity_id=self.origin_polity_id,
             senses=self.senses,
             is_archaic=self.is_archaic,
             history=[PhoneticHistoryEntry(e.epoch, e.tensor.copy(), e.event) for e in self._history],

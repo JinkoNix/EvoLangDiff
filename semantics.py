@@ -1,6 +1,6 @@
 """
 semantics.py — Continuous 7D Cognitive Semantic Space, Typed Derivations,
-and Prototype Anchors.
+Immutable Parent Etymology Snapshots, and Prototype Anchors.
 Part of the EvoLangDiff Engine.
 """
 
@@ -39,12 +39,22 @@ class LoanProvenance:
     generation_borrowed: int = 0
 
 
+@dataclass(frozen=True)
+class ParentSnapshot:
+    """Immutable historical record of a parent morpheme at the epoch of derivation."""
+    word_id: int
+    form_at_coinage: str
+    gloss_at_coinage: str
+    tensor_at_coinage: np.ndarray | None = None
+
+
 @dataclass
 class DerivationRecord:
     root_family_id: int
     derivation_type: DerivationType = DerivationType.ROOT
     local_parent_ids: tuple[int, ...] = ()
     provenance: LoanProvenance | None = None
+    parent_snapshots: tuple[ParentSnapshot, ...] = ()
 
 
 _CLINE_DEPTHS: dict[ClineStage, float] = {
@@ -132,8 +142,10 @@ class SemanticVector:
 
     @property
     def grammaticality_index(self) -> float:
-        lexical_mass = (self._coords[0] + 0.60 * self._coords[1]) / 1.60
-        return max(0.0, min(1.0, 1.0 - lexical_mass))
+        c, a, v, p, d, s, e = self._coords
+        lexical_mass = (c + 0.60 * a + 0.60 * d) / 2.20
+        qual_load = max(abs(v - 0.50), 0.70 * abs(p - 0.50), 0.40 * abs(e - 0.50))
+        return max(0.0, min(1.0, (1.0 - lexical_mass) * (1.0 - 0.55 * qual_load)))
 
     @property
     def is_grammatical(self) -> bool:
@@ -167,11 +179,6 @@ class SemanticVector:
         functional_target: Sequence[float] | None = None,
         cultural_attention: Sequence[float] | None = None
     ) -> SemanticVector:
-        """
-        Continuous Semantic Bleaching as a directional projection.
-        Substantive mass (concreteness, animacy) decays proportionally to cline depth,
-        re-projecting the vector toward the functional case axis.
-        """
         t = _CLINE_DEPTHS.get(stage, 0.0)
         if t <= 0.0:
             return self
